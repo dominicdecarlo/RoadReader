@@ -127,10 +127,10 @@ class ObjectDetector:
 
     def detect(self, frame):
         """
-        Returns list of detections: {'box': [x1, y1, x2, y2], 'conf': float, 'cls': int, 'label': str}
+        Returns list of detections: {'box': [x1, y1, x2, y2], 'conf': float, 'cls': int, 'label': str, 'id': int}
         """
-        # Lower confidence threshold to 0.15 to detect more objects
-        results = self.model(frame, verbose=False, stream=True, conf=0.15)
+        # Use model.track to enable object tracking (persist=True for video)
+        results = self.model.track(frame, persist=True, verbose=False, conf=0.15, tracker="bytetrack.yaml")
         detections = []
         
         for r in results:
@@ -142,6 +142,9 @@ class ObjectDetector:
                     conf = float(box.conf[0])
                     label = self.model.names[cls_id]
                     
+                    # Get Track ID if available
+                    track_id = int(box.id[0]) if box.id is not None else -1
+                    
                     # Special handling for traffic lights
                     if cls_id == 9: # Traffic Light
                         color_label = self.determine_traffic_light_color(frame, [int(x1), int(y1), int(x2), int(y2)])
@@ -152,7 +155,8 @@ class ObjectDetector:
                         'box': [int(x1), int(y1), int(x2), int(y2)],
                         'conf': conf,
                         'cls': cls_id,
-                        'label': label
+                        'label': label,
+                        'id': track_id
                     })
         return detections
 
@@ -209,11 +213,32 @@ class LaneDetector:
         right_lane = self.average_lines(right_lines, height)
         
         lane_center = None
+        lane_polygon = None
+        
         if left_lane and right_lane:
             lane_center = (left_lane[0][0] + right_lane[0][0]) // 2 + (left_lane[1][0] + right_lane[1][0]) // 2
             lane_center //= 2
+            
+            # Create polygon for driveable area
+            lane_polygon = np.array([
+                left_lane[1], left_lane[0], right_lane[0], right_lane[1]
+            ], np.int32)
+        
+        # Fallback if only one lane is detected (assume standard lane width or edge)
+        elif left_lane:
+             # Estimate right lane
+             lane_polygon = np.array([
+                left_lane[1], left_lane[0], 
+                (width, left_lane[0][1]), (width, left_lane[1][1])
+            ], np.int32)
+        elif right_lane:
+             # Estimate left lane
+             lane_polygon = np.array([
+                (0, right_lane[1][1]), (0, right_lane[0][1]),
+                right_lane[0], right_lane[1]
+            ], np.int32)
 
-        return left_lane, right_lane, lane_center
+        return left_lane, right_lane, lane_center, lane_polygon
 
     def average_lines(self, lines, height):
         if not lines: return None
@@ -232,37 +257,76 @@ class ThreatEvaluator:
         self.prev_boxes = {} # ID tracking could be added here for better TTC
         self.frame_count = 0
 
-    def assess(self, detections, lane_center, frame_width, frame_height):
+    def assess(self, detections, lane_polygon, lane_center, frame_width, frame_height):
         threats = []
         warnings = []
         
-        # Simple logic: Check if objects are in the center "danger zone"
-        danger_zone_x_min = frame_width // 3
-        danger_zone_x_max = 2 * frame_width // 3
+        # Define danger zones
+        # If no lane polygon, fallback to center screen
+        use_polygon = lane_polygon is not None
+        
+        center_x_min = frame_width // 3
+        center_x_max = 2 * frame_width // 3
         
         for obj in detections:
             x1, y1, x2, y2 = obj['box']
             obj_center_x = (x1 + x2) // 2
+            obj_bottom_y = y2
             obj_width = x2 - x1
             obj_height = y2 - y1
             
-            # Threat level calculation (simplified)
+            # Determine if object is in the driving lane
+            in_lane = False
+            if use_polygon:
+                # Check if bottom center of object is inside the lane polygon
+                # pointPolygonTest returns +ve (inside), -ve (outside), 0 (edge)
+                dist = cv2.pointPolygonTest(lane_polygon, (obj_center_x, obj_bottom_y), False)
+                if dist >= 0:
+                    in_lane = True
+            else:
+                # Fallback: Center of screen
+                if center_x_min < obj_center_x < center_x_max:
+                    in_lane = True
+            
+            # State Detection: Parked vs Driving
+            state = "Unknown"
             is_threat = False
             threat_msg = ""
             
-            # 1. Collision Risk (Object in front and large/close)
-            if danger_zone_x_min < obj_center_x < danger_zone_x_max:
-                # If object takes up significant portion of height, it's close
-                if obj_height > frame_height * 0.15: 
-                    is_threat = True
-                    threat_msg = "COLLISION RISK"
+            # Vehicle Logic
+            if obj['label'] in ['car', 'truck', 'bus', 'motorcycle']:
+                if in_lane:
+                    state = "Driving"
+                    # Threat if close
+                    if obj_height > frame_height * 0.15:
+                        is_threat = True
+                        threat_msg = "COLLISION RISK"
+                    else:
+                        threat_msg = "Traffic"
+                else:
+                    state = "Parked"
+                    # Non-threat usually, unless cutting in (not handled yet)
             
-            # 2. Pedestrian Warning
-            if obj['label'] == 'person':
-                if obj_height > frame_height * 0.1: # Close pedestrian
+            # Pedestrian/Animal Logic
+            elif obj['label'] in ['person', 'cat', 'dog', 'horse', 'sheep', 'cow']:
+                if in_lane:
+                    state = "On Road"
                     is_threat = True
-                    threat_msg = "PEDESTRIAN"
-
+                    threat_msg = "CRITICAL OBSTACLE"
+                else:
+                    state = "Roadside"
+                    if obj_height > frame_height * 0.1:
+                        is_threat = True
+                        threat_msg = "CAUTION" # Close to road
+            
+            # Debris Logic
+            elif obj['cls'] in [24, 25, 26, 28, 39]: # Debris classes
+                 if in_lane:
+                    state = "On Road"
+                    is_threat = True
+                    threat_msg = "DEBRIS"
+            
+            obj['state'] = state
             obj['is_threat'] = is_threat
             obj['threat_msg'] = threat_msg
             
@@ -318,7 +382,15 @@ class PathDrawer:
                 color = (0, 0, 255) # Red (Threat)
             
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-            label = f"{obj['label']} {obj['conf']:.2f}"
+            
+            # Label with ID and State
+            label = f"{obj['label']}"
+            if obj['id'] != -1:
+                label += f" #{obj['id']}"
+            
+            if obj.get('state'):
+                label += f" [{obj['state']}]"
+                
             if obj.get('threat_msg'):
                 label += f" | {obj['threat_msg']}"
             
@@ -418,10 +490,10 @@ def main():
             detections = detector.detect(frame)
             
             # 2. Lane Detection
-            left_lane, right_lane, lane_center = lane_detector.detect_lanes(frame)
+            left_lane, right_lane, lane_center, lane_polygon = lane_detector.detect_lanes(frame)
             
             # 3. Threat Assessment
-            threats, warnings, steering = threat_evaluator.assess(detections, lane_center, width, height)
+            threats, warnings, steering = threat_evaluator.assess(detections, lane_polygon, lane_center, width, height)
             
             # 4. FPS Calculation
             curr_time = time.time()
